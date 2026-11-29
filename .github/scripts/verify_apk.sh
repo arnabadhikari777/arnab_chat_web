@@ -19,6 +19,24 @@ unzip -tq "$apk" >/dev/null || fail "$(basename "$apk") is not a valid zip archi
 entries=$(unzip -Z1 "$apk")
 grep -qx 'AndroidManifest.xml' <<<"$entries" || fail "AndroidManifest.xml missing from the APK"
 grep -qx 'classes.dex' <<<"$entries" || fail "classes.dex missing from the APK"
+# A successful Gradle build is not enough: assert the actual offline web bundle is packaged.
+for asset in \
+  assets/public/index.html \
+  assets/public/login.html \
+  assets/public/messages.html \
+  assets/public/chat.html \
+  assets/public/settings.html \
+  assets/public/offline.html \
+  assets/public/static/js/bundle-boot.js \
+  assets/public/static/js/bundle-index.js \
+  assets/public/static/js/local-first.js \
+  assets/public/static/css/base.css \
+  assets/public/i18n/bundle-en.json \
+  assets/public/i18n/bundle-bn.json \
+  assets/goppo-backend.json \
+  assets/goppo-bridge.js; do
+  grep -Fqx "$asset" <<<"$entries" || fail "required bundled asset missing: $asset"
+done
 
 bt="$ANDROID_HOME/build-tools/35.0.0"
 [ -x "$bt/aapt2" ] || fail "aapt2 not found in $bt"

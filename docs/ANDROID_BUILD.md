@@ -40,7 +40,7 @@ still builds and works; it just reports `nativePush = false` (no native push, ca
 2. `base64 -w0 google-services.json` (macOS: `base64 -i google-services.json`) → GitHub secret **`GOOGLE_SERVICES_JSON_BASE64`**.
 3. Run the workflow. The step "Add Firebase client config" checks the file is for `com.goppo.chat` and is not a service-account key.
 The server-side **service-account key** is a different file and a different place: PythonAnywhere `.env`, never GitHub, never the APK
-(see `PHASE3_REPORT.md`).
+(see `docs/PHASE3_REPORT.md`).
 
 ## Changing things before release
 * **Application id**: `android-app/android/app/build.gradle` → `applicationId` and `android-app/capacitor.config.json` → `appId`

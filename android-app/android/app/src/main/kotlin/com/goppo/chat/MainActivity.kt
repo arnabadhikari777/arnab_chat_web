@@ -31,7 +31,7 @@ import java.lang.ref.WeakReference
 import kotlin.math.max
 
 /**
- * The only activity. Loads the live website (Capacitor `server.url`) and wires the Android side:
+ * The only activity. Loads the bundled offline-first UI and wires its Android side:
  * navigation guard, WebView permissions, back button, lifecycle events, keyboard/safe-area insets, full-screen video.
  */
 class MainActivity : BridgeActivity() {
@@ -68,18 +68,19 @@ class MainActivity : BridgeActivity() {
         NotificationChannels.ensure(this)                  // creates missing channels only; never touches the user's choices
         NativeCallManager.init(this)
         val startUrl = openUrlFrom(intent) ?: b.appUrl
-        // Official GoppoNative proxy for the remote site (after Capacitor's own script), then restart the page load that
-        // Capacitor already began so the very first page gets it too.
-        if (GoppoBridgeShim.install(b) || startUrl != b.appUrl) {
-            b.webView.stopLoading()
-            b.webView.loadUrl(startUrl)
-        }
+        // Install official Capacitor plugin proxies for the bundled UI. Attach our clients BEFORE restarting
+        // the initial load; otherwise a fast WebView can finish the first document on Capacitor's default client.
+        val bridgeInstalled = GoppoBridgeShim.install(b)
         if (policy != null) {
             b.setWebViewClient(GoppoWebViewClient(b, policy) { firstPageDone = true })
             // Created here (state CREATED): Capacitor's client registers ActivityResult launchers in its constructor.
             val chrome = GoppoChromeClient(b, policy, this)
             chromeClient = chrome
             b.webView.webChromeClient = chrome
+        }
+        if (bridgeInstalled || startUrl != b.appUrl) {
+            b.webView.stopLoading()
+            b.webView.loadUrl(startUrl)
         }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {

@@ -2,7 +2,7 @@
   "name": "goppo-chat-android",
   "version": "1.0.0",
   "private": true,
-  "description": "Goppo Chat Android shell (Capacitor 7). Loads the live website; no bundled copy of the site.",
+  "description": "Goppo Chat Android shell (Capacitor 7). Bundles the offline-first website UI into the APK.",
   "scripts": {
     "prepare:bridge": "node scripts/build-bridge.mjs",
     "build:web": "python3 ../chat-web/tools/build_android_web.py",

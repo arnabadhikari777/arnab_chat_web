@@ -63,9 +63,9 @@ def rewrite_links(html: str, backend: str) -> str:
 
 INDEX = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0b6e78"><title>Goppo</title>
+<meta name="theme-color" content="#0b6e78"><meta name="color-scheme" content="light"><title>Goppo</title>
 <style>html,body{margin:0;height:100%;background:#0b6e78;color:#fff;font:600 18px system-ui,sans-serif;display:grid;place-items:center}</style></head>
-<body><noscript>Goppo needs JavaScript.</noscript><span id="s">Goppo</span><script src="/static/js/bundle-boot.js"></script><script src="/static/js/bundle-index.js"></script></body></html>
+<body><noscript>Goppo চালাতে JavaScript চালু থাকতে হবে।</noscript><span id="s">Goppo</span><script src="/static/js/bundle-boot.js" onerror="document.getElementById('s').textContent='Goppo: boot file missing'"></script><script src="/static/js/bundle-index.js" onerror="document.getElementById('s').textContent='Goppo: startup file missing'"></script></body></html>
 """
 
 

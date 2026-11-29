@@ -10,7 +10,7 @@ import com.getcapacitor.Logger
  *
  * Capacitor injects its native bridge and the plugin method list into pages of the configured origin, but the website
  * does not bundle `@capacitor/core`, so only a deprecated "legacy" proxy would exist. This injects, at document start
- * and for the website origin only, the official `@capacitor/core` runtime plus `registerPlugin("GoppoNative")`
+ * and for the the app and local origins only, the official `@capacitor/core` runtime plus `registerPlugin("GoppoNative")`
  * (assets/goppo-bridge.js, built by `npm run prepare:bridge`). It is the same `registerPlugin` path an ordinary
  * Capacitor app uses, and it runs before platform.js.
  *
