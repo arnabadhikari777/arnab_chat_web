@@ -15,5 +15,5 @@ goppo-full/
 ```
 Environment files: `chat-web/.env.example` (PythonAnywhere only) and `calling-server/.env.example` (Render only). `CALLING_HMAC_SECRET` must be identical on both.
 
-Start with `docs/DEPLOYMENT_CHECKLIST.md`. Read `docs/TESTING_REPORT.md` and `docs/KNOWN_LIMITATIONS.md` first: they say exactly what was tested here and what still needs two real devices.
+Start with `DEPLOYMENT_CHECKLIST.md`. Read `TESTING_REPORT.md` and `KNOWN_LIMITATIONS.md` first: they say exactly what was tested here and what still needs two real devices.
 Local build + all tests: `./scripts/test_all.sh`.
