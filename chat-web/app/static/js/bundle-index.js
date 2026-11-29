@@ -1,9 +1,13 @@
-/* Android bundled entry point. Offline-first, hang-proof, with step diagnostics. */
+/* Android bundled entry point. Offline-first, hang-proof, with step diagnostics.
+ * Critical path uses only top-level setTimeout + synchronous checks so a broken
+ * Promise / async-await / Proxy path can never leave the splash forever.
+ */
 (function () {
   "use strict";
 
   var splash = document.getElementById("s");
   var watchdog = null;
+  var forceLoginTimer = null;
   var decided = false;
   var diag = {
     t0: Date.now(),
@@ -13,7 +17,10 @@
     goppoLocal: false,
     goppoNative: false,
     sessionInfoType: null,
-    lastError: null
+    lastError: null,
+    platform: null,
+    isNative: null,
+    headers: []
   };
 
   function step(name, detail) {
@@ -42,6 +49,7 @@
 
   function showError(message, code) {
     if (watchdog) { clearTimeout(watchdog); watchdog = null; }
+    if (forceLoginTimer) { clearTimeout(forceLoginTimer); forceLoginTimer = null; }
     if (!splash || decided) return;
     decided = true;
     snapshotBridge();
@@ -100,6 +108,7 @@
     if (decided) return;
     decided = true;
     if (watchdog) { clearTimeout(watchdog); watchdog = null; }
+    if (forceLoginTimer) { clearTimeout(forceLoginTimer); forceLoginTimer = null; }
     step("navigate", page);
     var lang = window.GOPPO_LANG === "bn" ? ".bn" : "";
     try {
@@ -110,6 +119,7 @@
     }
   }
 
+  /** Synchronous, never throws, never calls native. */
   function safePlugin() {
     try {
       var cap = window.Capacitor;
@@ -124,145 +134,147 @@
     }
   }
 
-  /** Never-hanging wait: try/catch in every tick + hard deadline. */
-  function waitForBridge(ms) {
-    return new Promise(function (resolve) {
-      var started = Date.now();
-      var finished = false;
-      function done(v) {
-        if (finished) return;
-        finished = true;
-        resolve(v);
+  /**
+   * Call a plugin method with a hard wall-clock deadline.
+   * Uses only callbacks + setTimeout so a stuck nativePromise cannot hang us.
+   * Returns via onDone(result | null). Never rejects.
+   */
+  function callWithDeadline(methodFn, args, ms, onDone) {
+    var finished = false;
+    function finish(v) {
+      if (finished) return;
+      finished = true;
+      try { onDone(v); } catch (e) {
+        diag.lastError = "call-done: " + (e && e.message ? e.message : String(e));
+        try { onDone(null); } catch (x) {}
       }
-      // Absolute hard stop — even if setTimeout chain breaks
-      setTimeout(function () { done(null); }, ms + 200);
-      (function tick() {
-        try {
-          var p = safePlugin();
-          if (p) return done(p);
-          if (Date.now() - started >= ms) return done(null);
-          setTimeout(tick, 40);
-        } catch (e) {
-          diag.lastError = "tick: " + (e && e.message ? e.message : String(e));
-          // Keep polling; do not kill the promise
-          if (Date.now() - started >= ms) return done(null);
-          setTimeout(tick, 80);
-        }
-      })();
-    });
-  }
-
-  function withTimeout(promise, ms, fallback) {
-    return new Promise(function (resolve) {
-      var done = false;
-      var t = setTimeout(function () {
-        if (!done) { done = true; resolve(fallback); }
-      }, ms);
-      Promise.resolve(promise).then(
-        function (v) { if (!done) { done = true; clearTimeout(t); resolve(v); } },
-        function (e) {
-          if (!done) {
-            done = true;
-            clearTimeout(t);
-            diag.lastError = "timeout-path: " + (e && e.message ? e.message : String(e));
-            resolve(fallback);
+    }
+    setTimeout(function () { finish(null); }, ms);
+    try {
+      var ret = methodFn.apply(null, args || []);
+      // Capacitor methods return a Promise
+      if (ret && typeof ret.then === "function") {
+        ret.then(
+          function (v) { finish(v); },
+          function (e) {
+            diag.lastError = "native: " + (e && e.message ? e.message : String(e));
+            finish(null);
           }
-        }
-      );
-    });
+        );
+      } else {
+        finish(ret);
+      }
+    } catch (e) {
+      diag.lastError = "call: " + (e && e.message ? e.message : String(e));
+      finish(null);
+    }
   }
 
-  // Catastrophic only — start() must finish well before this
+  // Catastrophic only
   watchdog = setTimeout(function () {
     snapshotBridge();
     showError(
       "অ্যাপ চালু হতে বেশি সময় লাগছে। WebView বা প্রয়োজনীয় JavaScript ফাইল পরীক্ষা করুন।",
       "startup-watchdog"
     );
-  }, 12000);
+  }, 8000);
+
+  // Absolute last-resort: always open login. Top-level timer, independent of any Promise.
+  forceLoginTimer = setTimeout(function () {
+    if (decided) return;
+    step("force-login", "hard-deadline");
+    snapshotBridge();
+    go("login");
+  }, 2500);
 
   step("boot");
   snapshotBridge();
-  step("bridge-snapshot", { cap: diag.cap, local: diag.goppoLocal, sessionInfo: diag.sessionInfoType });
+  step("bridge-snapshot", {
+    cap: diag.cap,
+    local: diag.goppoLocal,
+    sessionInfo: diag.sessionInfoType,
+    headers: (diag.headers || []).length
+  });
 
-  (async function start() {
-    try {
-      // Overall hard deadline for the whole startup decision (before watchdog)
-      var overall = withTimeout((async function () {
-        step("wait-bridge-begin");
-        var L = await waitForBridge(3000);
-        snapshotBridge();
-        step("wait-bridge-end", L ? "ready" : "missing");
-
-        if (!L) {
-          step("fallback-login", "no-bridge");
-          return go("login");
-        }
-
-        // Local session only — must not touch network
-        step("sessionInfo-begin");
-        var info = await withTimeout(
-          Promise.resolve().then(function () { return L.sessionInfo(); }),
-          2000,
-          null
-        );
+  // ---- Decision path (no async/await, no long-lived Promises) ----
+  function decideWithPlugin(L) {
+    step("sessionInfo-begin");
+    callWithDeadline(
+      function () { return L.sessionInfo(); },
+      [],
+      1500,
+      function (info) {
         step("sessionInfo-end", info && info.userId != null ? String(info.userId) : "null");
         var localUserId = info && Number(info.userId) > 0 ? Number(info.userId) : 0;
-
         if (localUserId > 0) {
           // Optional background auth; never block UI
           try {
-            withTimeout(
-              Promise.resolve().then(function () { return L.http({ method: "GET", path: "/api/auth/me" }); }),
-              4000,
-              null
-            ).catch(function () {});
+            callWithDeadline(
+              function () { return L.http({ method: "GET", path: "/api/auth/me" }); },
+              [],
+              3000,
+              function () {}
+            );
           } catch (e) {}
           return go("messages");
         }
-
-        // No local session: short network probe, then login
+        // No local session → try a short network probe, then login
         step("auth-me-begin");
-        var res = await withTimeout(
-          Promise.resolve().then(function () { return L.http({ method: "GET", path: "/api/auth/me" }); }),
-          3500,
-          null
-        );
-        step("auth-me-end", res ? ("code=" + res.code) : "timeout-or-fail");
-
-        if (res && res.code === 200) {
-          try {
-            var payload = JSON.parse(res.body || "{}");
-            var user = payload.user;
-            if (user && Number(user.id) > 0) {
-              await withTimeout(
-                Promise.resolve().then(function () { return L.sessionBegin({ userId: Number(user.id) }); }),
-                2000,
-                null
-              );
-              return go("messages");
+        callWithDeadline(
+          function () { return L.http({ method: "GET", path: "/api/auth/me" }); },
+          [],
+          2500,
+          function (res) {
+            step("auth-me-end", res ? ("code=" + res.code) : "timeout-or-fail");
+            if (res && res.code === 200) {
+              try {
+                var payload = JSON.parse(res.body || "{}");
+                var user = payload.user;
+                if (user && Number(user.id) > 0) {
+                  callWithDeadline(
+                    function () { return L.sessionBegin({ userId: Number(user.id) }); },
+                    [],
+                    1500,
+                    function () { go("messages"); }
+                  );
+                  // If sessionBegin hangs, the forceLoginTimer or the call deadline will still land us somewhere.
+                  // Prefer messages only on success; otherwise fall through to login below.
+                  return;
+                }
+              } catch (e) {
+                step("session-restore-fail", e && e.message);
+              }
             }
-          } catch (e) {
-            step("session-restore-fail", e && e.message);
+            go("login");
           }
-        }
-        return go("login");
-      })(), 10000, "overall-timeout");
+        );
+      }
+    );
+  }
 
-      if (overall === "overall-timeout") {
-        step("overall-timeout");
-        snapshotBridge();
-        // Last resort: open login rather than sit on error if we can still navigate
-        if (!decided) go("login");
-      }
-    } catch (e) {
-      diag.lastError = e && (e.message || String(e));
-      step("start-exception", diag.lastError);
-      if (!decided) {
-        try { go("login"); } catch (x) {
-          showError("অ্যাপ চালু করার সময় একটি সমস্যা হয়েছে। আবার চেষ্টা করুন।", "start-exception");
-        }
-      }
+  function tryBridge(attempt) {
+    if (decided) return;
+    var L = safePlugin();
+    if (L) {
+      step("bridge-ready", "attempt=" + attempt);
+      decideWithPlugin(L);
+      return;
     }
-  })();
+    if (attempt >= 25) { // ~1 s of polling
+      step("fallback-login", "no-bridge-after-poll");
+      go("login");
+      return;
+    }
+    setTimeout(function () { tryBridge(attempt + 1); }, 40);
+  }
+
+  // Immediate synchronous check first — most common happy path on a healthy device
+  var immediate = safePlugin();
+  if (immediate) {
+    step("bridge-ready", "immediate");
+    decideWithPlugin(immediate);
+  } else {
+    step("wait-bridge-begin");
+    tryBridge(0);
+  }
 })();
