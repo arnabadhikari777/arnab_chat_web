@@ -111,4 +111,8 @@ def create_app(config_name: str | None = None) -> Flask:
                 and current_user.is_authenticated):
             presence_service.touch(current_user)
 
+    from .services import schema_guard
+
+    schema_guard.ensure_current(app)      # a database behind the code is upgraded (SQLite, after a backup) or reported loudly
+
     return app

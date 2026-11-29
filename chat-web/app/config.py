@@ -68,6 +68,8 @@ class Config:
     # ---- database ----
     SQLALCHEMY_DATABASE_URI = _absolute_sqlite_url(env_str("DATABASE_URL", _default_db_url()))
     SQLALCHEMY_TRACK_MODIFICATIONS = False
+    # When a SQLite database is behind the code (a missed `flask db upgrade`), back it up and apply the additive migration at start-up.
+    AUTO_DB_UPGRADE = env_bool("AUTO_DB_UPGRADE", True)
 
     # ---- sessions & cookies ----
     PERMANENT_SESSION_LIFETIME = env_int("SESSION_LIFETIME_DAYS", 14) * 24 * 3600

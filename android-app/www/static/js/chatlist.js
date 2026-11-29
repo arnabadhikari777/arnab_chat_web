@@ -8,6 +8,7 @@
   const fast = Math.max(Number(document.body.dataset.pollActive) || 2500, Number(document.body.dataset.pollList) || 5000);
   const slow = Math.max(fast * 2, Number(document.body.dataset.pollIdle) || 12000);
   const COLORS = ["a", "b", "c", "d", "e"];
+  const REQUEST_TIMEOUT_MS = Number(document.body.dataset.pollTimeout) || 20000;   // a request that never answers must surface as an error, not as endless skeletons
   let last = "";
 
   const el = (tag, cls, text) => {
@@ -84,6 +85,27 @@
     if (failures) ms = Math.min(60000, ms * Math.pow(2, failures));
     timer = setTimeout(tick, ms);
   }
+  /* Say WHY loading failed. The banner used to be fixed text ("No internet connection") for every failure, which hid
+     server errors, expired sessions and maintenance behind a message about the person's connection. */
+  function showError(info) {
+    const t = window.app.t;
+    errorBox.replaceChildren(document.createTextNode(info.message + " "));
+    errorBox.dataset.kind = info.kind;
+    if (info.kind === "auth") {
+      const a = el("a", "", t("auth.login.submit"));
+      a.href = "/login";
+      errorBox.appendChild(a);
+    } else {
+      const b = el("button", "btn btn--ghost", t("common.retry"));
+      b.type = "button";
+      b.addEventListener("click", () => { failures = 0; unchanged = 0; tick(); });
+      errorBox.appendChild(b);
+    }
+    errorBox.classList.remove("hidden");
+    // Nothing was ever drawn: do not leave the loading skeletons on screen as if data were still coming.
+    if (last === "") list.classList.add("hidden");
+  }
+
   async function tick() {
     clearTimeout(timer); timer = null;
     if (busy || document.hidden) return;
@@ -92,18 +114,21 @@
     ctl = new AbortController();
     const signal = ctl.signal;
     await window.app.ready;
-    const res = await window.app.api("/api/chats", { signal });
+    const res = await window.app.api("/api/chats", { signal, timeout: REQUEST_TIMEOUT_MS });
     if (mine === gen) busy = false;
     if (signal.aborted || mine !== gen) return;
-    if (res.status === 401) return;                   // signed out: stop for good
-    errorBox.classList.toggle("hidden", res.ok);
     if (res.ok) {
+      errorBox.classList.add("hidden");
       failures = 0;
       const before = last;
       render(res.data);
       unchanged = last === before ? unchanged + 1 : 0;
       if (window.appBadge) { window.appBadge.set("messages", res.data.total_unread); window.appBadge.postpone(); }
-    } else failures = Math.min(failures + 1, 4);
+    } else {
+      showError(window.app.describeError(res));
+      if (res.status === 401) return;                 // session ended: polling cannot fix it, the person must sign in
+      failures = Math.min(failures + 1, 4);
+    }
     schedule();
   }
   document.addEventListener("visibilitychange", () => {

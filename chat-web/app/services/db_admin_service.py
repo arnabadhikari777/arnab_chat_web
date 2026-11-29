@@ -18,7 +18,7 @@ from ..models import (Conversation, Message, Notification, PushDelivery, PushSub
 from ..utils.time import utcnow
 from .errors import ServiceError
 
-NAME_RE = re.compile(r"^goppo-\d{8}-\d{6}(-pre-restore)?\.db$")
+NAME_RE = re.compile(r"^goppo-\d{8}-\d{6}(-pre-restore|-pre-upgrade)?\.db$")
 
 
 def _db_file() -> Path | None:

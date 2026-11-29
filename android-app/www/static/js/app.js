@@ -15,13 +15,26 @@
     return text;
   }
 
-  /* fetch wrapper: adds CSRF token, parses JSON, never throws raw errors at the UI */
+  /* fetch wrapper: adds CSRF token, parses JSON, never throws raw errors at the UI.
+     Result: { ok, status, data } or { ok:false, status, error }. status 0 means the request never got an answer
+     (offline, DNS, TLS, or the optional `timeout` in ms ran out: then timedOut is true). Any other status is an
+     answer from the server and must NOT be reported as "no internet" - use describeError(res). */
   async function api(url, options = {}) {
-    const opts = { credentials: "same-origin", ...options, headers: { Accept: "application/json", ...(options.headers || {}) } };
+    const { timeout, ...rest } = options;
+    const opts = { credentials: "same-origin", ...rest, headers: { Accept: "application/json", ...(rest.headers || {}) } };
     if (opts.method && opts.method.toUpperCase() !== "GET") opts.headers["X-CSRFToken"] = csrfToken;
     if (opts.json !== undefined) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(opts.json);
+    }
+    let timer = null, timedOut = false;
+    if (timeout > 0 && typeof AbortController !== "undefined") {
+      const ctl = new AbortController();
+      if (opts.signal) {
+        if (opts.signal.aborted) ctl.abort(); else opts.signal.addEventListener("abort", () => ctl.abort(), { once: true });
+      }
+      opts.signal = ctl.signal;
+      timer = setTimeout(() => { timedOut = true; ctl.abort(); }, timeout);
     }
     try {
       const res = await fetch(url, opts);
@@ -29,8 +42,25 @@
       if (!res.ok) return { ok: false, status: res.status, error: data.error || { message: t("toast.something_wrong") } };
       return { ok: true, status: res.status, data };
     } catch (e) {
-      return { ok: false, status: 0, error: { message: t("toast.network_error") } };
+      return { ok: false, status: 0, timedOut, error: { message: t("toast.network_error") } };
+    } finally {
+      if (timer) clearTimeout(timer);
     }
+  }
+
+  /* Why did a request fail? Only status 0 is a connection problem. Everything else is the server (or the session)
+     answering, and the person must see the real reason instead of a generic "No internet connection". */
+  function describeError(res) {
+    const status = (res && res.status) || 0;
+    const server = res && res.error && res.error.message;
+    if (status === 0) return { kind: "network", message: t("toast.network_error") };
+    if (status === 401) return { kind: "auth", message: t("error.401.message") };
+    if (status === 403) return { kind: "forbidden", message: server || t("error.403.message") };
+    if (status === 404) return { kind: "notfound", message: server || t("error.404.message") };
+    if (status === 429) return { kind: "rate", message: t("error.429.message") };
+    if (status === 503) return { kind: "unavailable", message: server || t("error.500.message") };   // maintenance / switched off: server text
+    if (status >= 500) return { kind: "server", message: t("error.500.message") };
+    return { kind: "other", message: server || t("toast.something_wrong") };
   }
 
   function toast(text, kind) {
@@ -131,7 +161,7 @@
   window.addEventListener("offline", () => { wasOffline = true; ready.then(() => toast(t("toast.offline"), "error")); });
   window.addEventListener("online", () => { if (wasOffline) { wasOffline = false; ready.then(() => toast(t("toast.back_online"))); } });
 
-  window.app = { platform: window.GoppoPlatform || null, fmtTime, fmtDay, fmtStamp, lastSeen, sameDay, api, toast, confirmDialog, t, ready };
+  window.app = { platform: window.GoppoPlatform || null, fmtTime, fmtDay, fmtStamp, lastSeen, sameDay, api, describeError, toast, confirmDialog, t, ready };
 })();
 
 

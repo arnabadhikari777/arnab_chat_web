@@ -277,12 +277,19 @@
   }
 
   /* ---------------------------------------------------------------- loading & polling */
+  /* The banner used to say "No internet connection" for every failure. Show the real reason: only status 0 is the network. */
+  function showLoadError(res) {
+    const banner = $("chat-offline");
+    banner.textContent = window.app.describeError(res).message;
+    banner.classList.remove("hidden");
+  }
+
   async function loadFirst() {
     await window.app.ready;
     const res = await api(API + "/messages");
     if (!res.ok) {
+      showLoadError(res);
       if (res.status === 404 || res.status === 401) { state.stopped = true; return; }
-      $("chat-offline").classList.remove("hidden");
       // retry later; while the tab is hidden just remember to retry when it is shown again
       setTimeout(() => { if (document.hidden) state.retryOnShow = true; else loadFirst(); }, POLL_IDLE);
       return;
@@ -327,8 +334,8 @@
     const url = API + "/poll?after=" + state.lastId + "&since=" + encodeURIComponent(state.serverTime);
     const res = await api(url, { signal: mine.signal });
     if (mine.signal.aborted) return false;            // the tab was hidden meanwhile; the answer is dropped
+    if (res.ok) $("chat-offline").classList.add("hidden"); else showLoadError(res);
     if (res.status === 404 || res.status === 401) { state.stopped = true; return false; }
-    $("chat-offline").classList.toggle("hidden", res.ok);
     if (!res.ok) { failures = Math.min(failures + 1, 4); return false; }
     failures = 0;
     const stick = nearBottom();
