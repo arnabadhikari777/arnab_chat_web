@@ -24,10 +24,22 @@ const mainActivity = read(resolve(root, "android/app/src/main/kotlin/com/goppo/c
 // The method list comes from the REAL plugin source (every @PluginMethod), so a new method cannot be forgotten here.
 const pluginSrc = read(resolve(root, "android/app/src/main/kotlin/com/goppo/chat/GoppoNativePlugin.kt"));
 const methods = [...pluginSrc.matchAll(/@PluginMethod\s+fun (\w+)\(/g)].map((m) => m[1]);
-const headers = [{ name: "GoppoNative", methods: [...methods.map((name) => ({ name, rtype: "promise" })), { name: "addListener" }, { name: "removeListener" }] }];
+const localSrc = read(resolve(root, "android/app/src/main/kotlin/com/goppo/chat/local/GoppoLocalPlugin.kt"));
+const localMethods = [...localSrc.matchAll(/@PluginMethod\s+fun (\w+)\(/g)].map((m) => m[1]);
+const headers = [
+  { name: "GoppoNative", methods: [...methods.map((name) => ({ name, rtype: "promise" })), { name: "addListener" }, { name: "removeListener" }] },
+  { name: "GoppoLocal", methods: [...localMethods.map((name) => ({ name, rtype: "promise" })), { name: "addListener" }, { name: "removeListener" }] },
+];
 const globalJs = "window.Capacitor = { DEBUG: false, isLoggingEnabled: false, Plugins: {} };";
-const legacyPluginJs = `(function(w){ var a=(w.Capacitor=w.Capacitor||{}); var p=(a.Plugins=a.Plugins||{}); var t=(p['GoppoNative']={});
-  t.addListener=function(e,cb){return w.Capacitor.addListener('GoppoNative',e,cb)}; t.getCapabilities=function(o){return w.Capacitor.nativePromise('GoppoNative','getCapabilities',o)}; })(window);
+const legacyPluginJs = `(function(w){ var a=(w.Capacitor=w.Capacitor||{}); var p=(a.Plugins=a.Plugins||{});
+  var t=(p['GoppoNative']={});
+  t.addListener=function(e,cb){return w.Capacitor.addListener('GoppoNative',e,cb)};
+  t.getCapabilities=function(o){return w.Capacitor.nativePromise('GoppoNative','getCapabilities',o)};
+  var L=(p['GoppoLocal']={});
+  L.sessionInfo=function(o){return w.Capacitor.nativePromise('GoppoLocal','sessionInfo',o)};
+  L.http=function(o){return w.Capacitor.nativePromise('GoppoLocal','http',o)};
+  L.sessionBegin=function(o){return w.Capacitor.nativePromise('GoppoLocal','sessionBegin',o)};
+})(window);
 window.Capacitor.PluginHeaders = ${JSON.stringify(headers)};`;
 
 function makeWindow({ userAgent, order }) {
@@ -59,21 +71,32 @@ function makeWindow({ userAgent, order }) {
       setTimeout(() => sandbox.androidBridge.onmessage({ data: JSON.stringify({ callbackId: msg.callbackId, pluginId: msg.pluginId, methodName: msg.methodName, success: ok, ...(ok ? { data } : { error: data }) }) }), 0);
     },
   };
+  native.handle = (msg) => {
+    if (msg.pluginId === "GoppoLocal") {
+      switch (msg.methodName) {
+        case "sessionInfo": return native.reply(msg, { userId: null });
+        case "http": return native.reply(msg, { code: 0, body: "" });
+        case "sessionBegin": return native.reply(msg, { userId: (msg.options && msg.options.userId) || null });
+        default: return native.reply(msg, {}, false);
+      }
+    }
+    if (msg.pluginId !== "GoppoNative") return;
+    switch (msg.methodName) {
+      case "getCapabilities": return native.reply(msg, { capabilities: native.capabilities, appVersion: "1.0.0", appBuild: 1, deviceId: "11111111-2222-3333-4444-555555555555", platform: "android", sdkInt: 34, nativeApiVersion: 1 });
+      case "getPushToken": return native.reply(msg, { configured: false, token: null, reason: "not_configured" });
+      case "notify": return native.reply(msg, { ok: true });
+      case "addListener": callbacks[msg.options.eventName] = msg.callbackId; return;
+      case "backResult": return native.reply(msg, {});
+      case "commandResult": native.commandResults.push(msg.options); return native.reply(msg, {});
+      case "getAudioDevices": return native.reply(msg, { devices: [{ id: "earpiece", type: "earpiece", name: "Phone" }], selected: "earpiece", muted: false, backend: "telecom" });
+      case "getNotificationStatus": return native.reply(msg, { enabled: true, permission: "granted", fullScreenIntent: "granted" });
+      default: return native.reply(msg, {}, false);
+    }
+  };
   sandbox.androidBridge = {
     postMessage(str) {
       const msg = JSON.parse(str); sent.push(msg);
-      if (msg.pluginId !== "GoppoNative") return;
-      switch (msg.methodName) {
-        case "getCapabilities": return native.reply(msg, { capabilities: native.capabilities, appVersion: "1.0.0", appBuild: 1, deviceId: "11111111-2222-3333-4444-555555555555", platform: "android", sdkInt: 34, nativeApiVersion: 1 });
-        case "getPushToken": return native.reply(msg, { configured: false, token: null, reason: "not_configured" });
-        case "notify": return native.reply(msg, { ok: true });
-        case "addListener": callbacks[msg.options.eventName] = msg.callbackId; return;
-        case "backResult": return native.reply(msg, {});
-        case "commandResult": native.commandResults.push(msg.options); return native.reply(msg, {});
-        case "getAudioDevices": return native.reply(msg, { devices: [{ id: "earpiece", type: "earpiece", name: "Phone" }], selected: "earpiece", muted: false, backend: "telecom" });
-        case "getNotificationStatus": return native.reply(msg, { enabled: true, permission: "granted", fullScreenIntent: "granted" });
-        default: return native.reply(msg, {}, false);
-      }
+      return native.handle(msg);
     },
   };
   native.emit = (eventName, data) => sandbox.androidBridge.onmessage({ data: JSON.stringify({ callbackId: callbacks[eventName], pluginId: "GoppoNative", methodName: "addListener", success: true, data }) });
@@ -180,4 +203,32 @@ console.log("verify-bridge: real native-bridge.js + shim + real platform.js");
   const P = w.sandbox.GoppoPlatform;
   await check("normal browser: platform.js still works with no native layer", () => { assert.ok(P); assert.equal(P.info.native, false); assert.equal(P.has("openExternal"), false); });
 }
+
+// ---- GoppoLocal startup surface (what bundle-index.js needs)
+{
+  const w = makeWindow({ userAgent: UA, order: ["capacitor", "shim"] });
+  const cap = w.sandbox.Capacitor;
+  await check("GoppoLocal is registered on Capacitor.Plugins", () => {
+    assert.ok(cap.Plugins && cap.Plugins.GoppoLocal, "Plugins.GoppoLocal missing");
+  });
+  await check("GoppoLocal.sessionInfo is a function", () => {
+    assert.equal(typeof cap.Plugins.GoppoLocal.sessionInfo, "function");
+  });
+  await check("GoppoLocal.http is a function", () => {
+    assert.equal(typeof cap.Plugins.GoppoLocal.http, "function");
+  });
+  // Simulate native reply for sessionInfo
+  const orig = w.native.handle;
+  w.native.handle = (msg) => {
+    if (msg.pluginId === "GoppoLocal" && msg.methodName === "sessionInfo") {
+      return w.native.reply(msg, { userId: null });
+    }
+    return orig(msg);
+  };
+  await check("GoppoLocal.sessionInfo() resolves (startup path)", async () => {
+    const info = await cap.Plugins.GoppoLocal.sessionInfo();
+    assert.ok(info === null || typeof info === "object");
+  });
+}
+
 console.log(`verify-bridge: ${process.exitCode ? "FAILED" : "all " + passed + " checks passed"}`);

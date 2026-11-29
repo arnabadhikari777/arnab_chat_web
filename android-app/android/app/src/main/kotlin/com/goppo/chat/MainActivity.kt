@@ -71,6 +71,9 @@ class MainActivity : BridgeActivity() {
         // Install official Capacitor plugin proxies for the bundled UI. Attach our clients BEFORE restarting
         // the initial load; otherwise a fast WebView can finish the first document on Capacitor's default client.
         val bridgeInstalled = GoppoBridgeShim.install(b)
+        com.getcapacitor.Logger.info(
+            "Goppo: onCreate bridgeInstalled=$bridgeInstalled ds=${GoppoBridgeShim.documentStartSupported} err=${GoppoBridgeShim.installError} startUrl=$startUrl appUrl=${b.appUrl} policy=${policy != null}"
+        )
         if (policy != null) {
             b.setWebViewClient(GoppoWebViewClient(b, policy) { firstPageDone = true })
             // Created here (state CREATED): Capacitor's client registers ActivityResult launchers in its constructor.
@@ -78,10 +81,10 @@ class MainActivity : BridgeActivity() {
             chromeClient = chrome
             b.webView.webChromeClient = chrome
         }
-        if (bridgeInstalled || startUrl != b.appUrl) {
-            b.webView.stopLoading()
-            b.webView.loadUrl(startUrl)
-        }
+        // Always restart the first load after our WebViewClient + bridge shim are in place.
+        // Capacitor may have already started loading index.html on the default client.
+        b.webView.stopLoading()
+        b.webView.loadUrl(startUrl)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = handleBack()

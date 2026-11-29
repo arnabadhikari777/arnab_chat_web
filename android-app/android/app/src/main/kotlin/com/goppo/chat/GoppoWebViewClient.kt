@@ -19,10 +19,10 @@ import com.goppo.chat.push.SitePaths
  * Capacitor's default client would open ANY scheme through an Intent; this replaces that.
  */
 class GoppoWebViewClient(
-    bridge: Bridge,
+    private val goppoBridge: Bridge,
     private val policy: UrlPolicy,
     private val onFirstPageDone: () -> Unit,
-) : BridgeWebViewClient(bridge) {
+) : BridgeWebViewClient(goppoBridge) {
 
     private fun decide(view: WebView, url: String?, isMainFrame: Boolean): Boolean {
         // The website's own links to pages that have a bundled twin open the local page (works offline, from the local database).
@@ -104,11 +104,28 @@ class GoppoWebViewClient(
         GoppoRuntime.currentPath = path
         // Opening a chat clears its notification (and the group summary when it was the last one).
         SitePaths.conversationId(path)?.let { MessageNotifier.cancelConversation(view.context, it) }
+        // Ensure bridge script is present even when DocumentStartScript is missing or missed the first load.
+        if (policy.isLocalOrigin(url) || policy.isAppOrigin(url)) {
+            GoppoBridgeShim.injectNow(view, goppoBridge)
+        }
+        com.getcapacitor.Logger.info(
+            "Goppo: onPageStarted url=$url local=${policy.isLocalOrigin(url)} ds=${GoppoBridgeShim.documentStartSupported} err=${GoppoBridgeShim.installError}"
+        )
     }
 
     override fun onPageFinished(view: WebView, url: String?) {
         super.onPageFinished(view, url)
         onFirstPageDone()
+        // Second chance: inject after DOM is ready so bundle-index can see Capacitor.Plugins.
+        if (policy.isLocalOrigin(url) || policy.isAppOrigin(url)) {
+            GoppoBridgeShim.injectNow(view, goppoBridge)
+        }
+        // Probe whether the page can see GoppoLocal (visible in chrome://inspect / logcat via console).
+        view.evaluateJavascript(
+            "(function(){try{var c=window.Capacitor,p=c&&c.Plugins,L=p&&p.GoppoLocal;return JSON.stringify({cap:!!c,plugins:!!p,local:!!L,session:L&&typeof L.sessionInfo,native:!!(p&&p.GoppoNative),platform:c&&c.getPlatform&&c.getPlatform()})}catch(e){return JSON.stringify({err:String(e)})}})()"
+        ) { result ->
+            com.getcapacitor.Logger.info("Goppo: bridge-probe url=$url result=$result")
+        }
     }
 
     /** Offline / DNS / TLS failure of the page itself: show the small offline page. HTTP error codes (404, 500) are left to the website. */

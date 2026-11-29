@@ -1,54 +1,72 @@
-# Android startup root-cause fix (2026-11-29)
+# Android startup root-cause fix (2026-11-29, revision 2)
 
 ## Symptom
-After install the APK showed:
+Error panel after ~10–12s:
 
-> অ্যাপ চালু হতে বেশি সময় লাগছে। WebView বা প্রয়োজনীয় JavaScript ফাইল পরীক্ষা করুন।
+> Goppo খুলতে সমস্যা হচ্ছে  
+> … WebView বা প্রয়োজনীয় JavaScript ফাইল…  
+> code=startup-watchdog
 
-with a Retry button. Build and unit tests were green.
+## Root causes (verified)
 
-## Root cause
-`android-app/www/static/js/bundle-index.js` (and the copy under `chat-web/app/static/js/`) started a 10 s watchdog, then:
+### A. Network hang past the watchdog (primary on devices with slow/offline network)
+`bundle-index.js` **awaited** `GoppoLocal.http({ path: "/api/auth/me" })` with no client-side timeout.
+`ApiClient` used 10s connect + 25s read → the JS 10s watchdog fired first.
 
-1. waited up to 5 s for `Capacitor.Plugins.GoppoLocal`
-2. called `sessionInfo()` (local, fast)
-3. **awaited** `GoppoLocal.http({ method: "GET", path: "/api/auth/me" })`
+### B. `waitForBridge` could hang forever
+The `tick()` polling loop had **no try/catch**. Any exception inside the async callback left the outer Promise pending forever → `await waitForBridge(...)` never returned → watchdog.
 
-`ApiClient` used `connectTimeout = 10_000` and `readTimeout = 25_000`. On offline, slow DNS, or a slow backend the native call stayed pending past the 10 s watchdog. The watchdog then painted the error screen even though the call would eventually return `code: 0` and the script would have routed to login/messages.
+### C. Broken `goppo-bridge.js` construction
+`@capacitor/core`’s `capacitor.js` IIFE only assigns to a local `capacitorExports` object and **never** touches `window.Capacitor`. The trailing register IIFE required `cap.registerPlugin`, which was therefore never installed.  
+Startup still has Capacitor’s **legacy** plugin proxies from `JSExport.getPluginJS()` (those are enough for `sessionInfo`), but the official registerPlugin path was dead.
 
-This is the opposite of offline-first behaviour: a cold start with no local session (or with a local session but no network) should never block on the network.
+### D. verify-bridge never tested GoppoLocal
+Only GoppoNative was exercised. Startup’s actual dependency (`GoppoLocal.sessionInfo` / `http`) was untested.
 
-## Fix
-1. **`bundle-index.js`** (both locations)
-   - Prefer the local session: if `sessionInfo().userId > 0`, go to `messages` immediately.
-   - Race every network call with a short timeout (`withTimeout(..., 4000, null)`).
-   - Fire-and-forget an optional auth check when a local session already exists.
-   - Clear the watchdog as soon as a destination page is chosen.
-   - Raise the catastrophic watchdog only to 12 s and attach a short diagnostic detail.
-   - Keep the same visible error UI and Retry button for real failures (missing assets, total bridge death).
+### E. DocumentStartScript failure had no fallback
+If `DOCUMENT_START_SCRIPT` was missing or origin registration failed, no secondary inject ran before page scripts.
 
-2. **`ApiClient.kt`**
-   - Reduce default JSON request timeouts to 6 s connect / 12 s read (still enough for normal API use; media uploads keep their longer timeouts).
+## Fixes
 
-3. **`build_native.sh` (repo root)**
-   - Was empty; now a thin wrapper that calls `scripts/build_native.sh` so callers at the root do not fail silently.
+| File | Change |
+|------|--------|
+| `android-app/www/static/js/bundle-index.js` | Hang-proof startup: try/catch in every tick, hard deadline on waitForBridge, `withTimeout` on every native call, overall 10s ceiling that forces `go("login")`, step diagnostics on the error panel |
+| `chat-web/app/static/js/bundle-index.js` | Same (CI source of truth) |
+| `android-app/scripts/build-bridge.mjs` | Merge `registerPlugin` from `capacitorExports` onto live `window.Capacitor`; register both GoppoNative and GoppoLocal |
+| `android-app/.../GoppoBridgeShim.kt` | Track support/error; `injectNow()` fallback via `evaluateJavascript` |
+| `android-app/.../GoppoWebViewClient.kt` | Call `injectNow` on page start/finish; log bridge probe to logcat |
+| `android-app/.../MainActivity.kt` | Always restart first load after clients+shim; log install status |
+| `android-app/.../ApiClient.kt` | Default JSON timeouts 6s/12s |
+| `android-app/scripts/verify-bridge.mjs` | Tests GoppoLocal.sessionInfo / http registration and resolution |
+| `build_native.sh` | Thin wrapper (was empty) |
 
-## What was deliberately not changed
-- No architecture rewrite, no removal of the native bridge, no lengthening of the watchdog as the primary “fix”.
-- Authentication security, CSRF, cookie handling and the offline outbox remain intact.
-- First-time login still requires the network (by design).
+## Runtime behaviour after fix
 
-## Expected behaviour after the fix
-| Condition                         | Result                                      |
-|-----------------------------------|---------------------------------------------|
-| Offline, no local session         | Login page within ~4 s                      |
-| Offline, local session present    | Messages page immediately                   |
-| Online, valid server session      | Messages (or login if server says 401)      |
-| Missing JS / dead bridge          | Error panel with Retry (watchdog / onerror) |
+| Condition | Result |
+|-----------|--------|
+| No Capacitor / no GoppoLocal | Login within ~3s (no watchdog) |
+| Bridge OK, no local session, offline/slow API | Login within ~3.5s after auth timeout |
+| Bridge OK, local session present | Messages immediately |
+| Catastrophic JS failure | Error panel with **step diagnostics** (cap/plugins/GoppoLocal/headers/steps) |
 
-## Validation performed here
-- `node --check` on both copies of `bundle-index.js`
-- Manual review of MainActivity, GoppoBridgeShim, GoppoLocalPlugin, ApiClient, UrlPolicy, index.html
-- Previous CI diagnostics (76 Kotlin tests, 0 failures; Debug APK assemble successful)
+## Validation performed in this environment
 
-Emulator / physical-device runtime logcat was not available in this environment; the next GitHub Actions build + install on a phone is the definitive confirmation.
+- `node --check` on bundle-index.js
+- `node scripts/verify-bridge.mjs` → **18/18 passed** (including GoppoLocal startup surface)
+- Simulated no-bridge cold start → navigated to `/login.html` at 3013ms, no error panel
+- Simulated hanging `http()` → navigated to `/login.html` at 3502ms, no error panel
+- Emulator / physical device logcat: **not available here** — must be confirmed on the next CI APK install
+
+## How to read the new error panel
+If the watchdog still appears, the panel shows:
+
+```
+code=startup-watchdog
+t=...ms
+cap=true/false plugins=true/false
+GoppoLocal=true/false sessionInfo=function|missing
+headers=[...]
+steps=0:boot,1:wait-bridge-begin,...
+```
+
+That identifies the exact step that never completed. Logcat lines tagged `Goppo:` / `[GoppoStartup]` give the native side of the same timeline.
