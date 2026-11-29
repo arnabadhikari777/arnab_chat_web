@@ -70,6 +70,19 @@ android {
     lint {
         abortOnError false
     }
+
+    testOptions {
+        unitTests.all {
+            // Diagnostics only (no test is skipped, filtered or made lenient): every test reports PASSED / FAILED / SKIPPED in the
+            // Gradle log, and a failure prints its full assertion message and stack trace instead of only "There were failing tests".
+            testLogging {
+                events "passed", "failed", "skipped"
+                exceptionFormat "full"
+                showCauses true
+                showStackTraces true
+            }
+        }
+    }
 }
 
 repositories {

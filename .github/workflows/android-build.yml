@@ -1,6 +1,10 @@
 name: Android build
 
 # Builds the Goppo Chat Android app (Capacitor 7 + Kotlin) and uploads the APK(s) as workflow artifacts.
+#  - Order: static checks -> Kotlin unit tests -> test-result guard -> Debug APK -> APK verification -> (Release APK). A step only
+#    runs when every earlier step passed, so an APK artifact always means "tests passed AND the APK was inspected".
+#  - Failures are classified (Kotlin compilation / Kotlin test assertion / Gradle dependency / APK compilation / APK packaging) in the
+#    run summary, and the complete Gradle logs + HTML/XML test reports are uploaded even when a step fails.
 #  - Debug APK: always, no secrets needed.
 #  - Release APK: only when all four signing secrets exist (see docs/ANDROID_BUILD.md). Nothing is published to Google Play.
 #  - Firebase (Phase 3): if the GOOGLE_SERVICES_JSON_BASE64 secret exists it is decoded into android-app/android/app/google-services.json
@@ -14,15 +18,32 @@ on:
         description: "Also build a signed Release APK (needs the signing secrets)"
         type: boolean
         default: false
+      gradle_info:
+        description: "Run Gradle with --info (very verbose; use when a failure needs more detail)"
+        type: boolean
+        default: false
   push:
     branches: [main, master]
     paths:
       - "android-app/**"
       - ".github/workflows/android-build.yml"
-      - "chat-web/app/static/js/platform.js"
+      - ".github/scripts/**"
+      # the APK bundles the website's own frontend (chat-web/tools/build_android_web.py renders these)
+      - "chat-web/app/templates/**"
+      - "chat-web/app/static/**"
+      - "chat-web/app/i18n/**"
+      - "chat-web/tools/build_android_web.py"
+      - "chat-web/requirements.txt"
   pull_request:
     paths:
       - "android-app/**"
+      - ".github/workflows/android-build.yml"
+      - ".github/scripts/**"
+      - "chat-web/app/templates/**"
+      - "chat-web/app/static/**"
+      - "chat-web/app/i18n/**"
+      - "chat-web/tools/build_android_web.py"
+      - "chat-web/requirements.txt"
 
 permissions:
   contents: read
@@ -43,6 +64,10 @@ jobs:
       HAS_FIREBASE: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 != '' }}
       HAS_SIGNING: ${{ secrets.GOPPO_KEYSTORE_BASE64 != '' && secrets.GOPPO_KEYSTORE_PASSWORD != '' && secrets.GOPPO_KEY_ALIAS != '' && secrets.GOPPO_KEY_PASSWORD != '' }}
       GOPPO_VERSION_CODE: ${{ github.run_number }}
+      GRADLE_INFO: ${{ inputs.gradle_info && '--info' || '' }}
+      DIAG: ${{ github.workspace }}/ci-diagnostics
+      REPORT: ${{ github.workspace }}/.github/scripts/gradle_report.py
+      VERIFY_APK: ${{ github.workspace }}/.github/scripts/verify_apk.sh
 
     steps:
       - uses: actions/checkout@v5
@@ -112,13 +137,54 @@ jobs:
       - name: Make the Gradle wrapper executable (a ZIP upload can drop the permission bit)
         run: chmod +x android/gradlew
 
+      # ---------------------------------------------------------------- 1. Kotlin unit tests (required before any APK)
+      # Unqualified task on purpose: it runs the app's tests AND every library module's tests. --continue lets all modules
+      # report, so the log shows every failing task at once. The step keeps Gradle's exit code (bash -o pipefail through tee).
       - name: Kotlin unit tests
+        id: unit
+        shell: bash
+        timeout-minutes: 25
         working-directory: android-app/android
-        run: ./gradlew --no-daemon testDebugUnitTest
+        run: |
+          mkdir -p "$DIAG"
+          ./gradlew --no-daemon --continue --console=plain --stacktrace $GRADLE_INFO testDebugUnitTest 2>&1 | tee "$DIAG/kotlin-unit-tests.log"
 
+      - name: Explain Kotlin unit test failure
+        if: ${{ failure() && steps.unit.outcome == 'failure' }}
+        run: |
+          python3 "$REPORT" failure "$DIAG/kotlin-unit-tests.log" tests > "$DIAG/summary-unit.md" 2> "$DIAG/annotation-unit.txt" || true
+          cat "$DIAG/summary-unit.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "$DIAG/annotation-unit.txt"
+
+      # Guard against silent regressions: results must exist, nothing failed, NOTHING SKIPPED, and every test class must have run.
+      - name: Verify the unit test results are complete
+        id: junit
+        shell: bash
+        run: |
+          python3 "$REPORT" tests android --expect \
+            PushParserTest CallSessionsTest CallSessionsBugfixTest AudioModelTest \
+            LocalFirstLogicTest UrlPolicyTest BridgeContractTest ExampleUnitTest | tee "$DIAG/unit-test-results.md" >> "$GITHUB_STEP_SUMMARY"
+
+      # ---------------------------------------------------------------- 2. Debug APK (only after the tests passed)
       - name: Build Debug APK
+        id: debug
+        shell: bash
+        timeout-minutes: 25
         working-directory: android-app/android
-        run: ./gradlew --no-daemon assembleDebug -PgoppoVersionCode=${GOPPO_VERSION_CODE} -PgoppoVersionName=1.0.${GOPPO_VERSION_CODE}
+        run: |
+          ./gradlew --no-daemon --console=plain --stacktrace $GRADLE_INFO assembleDebug -PgoppoVersionCode=${GOPPO_VERSION_CODE} -PgoppoVersionName=1.0.${GOPPO_VERSION_CODE} 2>&1 | tee "$DIAG/assemble-debug.log"
+
+      - name: Explain Debug APK build failure
+        if: ${{ failure() && steps.debug.outcome == 'failure' }}
+        run: |
+          python3 "$REPORT" failure "$DIAG/assemble-debug.log" debug > "$DIAG/summary-debug.md" 2> "$DIAG/annotation-debug.txt" || true
+          cat "$DIAG/summary-debug.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "$DIAG/annotation-debug.txt"
+
+      - name: Verify Debug APK (exists, non-empty, package id, version, signature)
+        id: verify_debug
+        working-directory: android-app/android
+        run: bash "$VERIFY_APK" app/build/outputs/apk/debug com.goppo.chat "$GOPPO_VERSION_CODE" "1.0.$GOPPO_VERSION_CODE"
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v6
@@ -128,6 +194,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      # ---------------------------------------------------------------- 3. Signed Release APK (needs the signing secrets)
       - name: Decode release keystore
         id: keystore
         if: ${{ env.HAS_SIGNING == 'true' && (github.event_name == 'push' || inputs.build_release) }}
@@ -138,17 +205,34 @@ jobs:
           echo "path=$RUNNER_TEMP/goppo-release.jks" >> "$GITHUB_OUTPUT"
 
       - name: Build signed Release APK
+        id: release
         if: ${{ steps.keystore.outcome == 'success' }}
+        shell: bash
+        timeout-minutes: 25
         working-directory: android-app/android
         env:
           GOPPO_KEYSTORE_FILE: ${{ steps.keystore.outputs.path }}
           GOPPO_KEYSTORE_PASSWORD: ${{ secrets.GOPPO_KEYSTORE_PASSWORD }}
           GOPPO_KEY_ALIAS: ${{ secrets.GOPPO_KEY_ALIAS }}
           GOPPO_KEY_PASSWORD: ${{ secrets.GOPPO_KEY_PASSWORD }}
-        run: ./gradlew --no-daemon assembleRelease -PgoppoVersionCode=${GOPPO_VERSION_CODE} -PgoppoVersionName=1.0.${GOPPO_VERSION_CODE}
+        # No --info here: the signing step must never be run with extra-verbose logging.
+        run: ./gradlew --no-daemon --console=plain --stacktrace assembleRelease -PgoppoVersionCode=${GOPPO_VERSION_CODE} -PgoppoVersionName=1.0.${GOPPO_VERSION_CODE} 2>&1 | tee "$DIAG/assemble-release.log"
+
+      - name: Explain Release APK build failure
+        if: ${{ failure() && steps.release.outcome == 'failure' }}
+        run: |
+          python3 "$REPORT" failure "$DIAG/assemble-release.log" release > "$DIAG/summary-release.md" 2> "$DIAG/annotation-release.txt" || true
+          cat "$DIAG/summary-release.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "$DIAG/annotation-release.txt"
+
+      - name: Verify Release APK (exists, non-empty, package id, version, signature)
+        id: verify_release
+        if: ${{ steps.release.outcome == 'success' }}
+        working-directory: android-app/android
+        run: bash "$VERIFY_APK" app/build/outputs/apk/release com.goppo.chat "$GOPPO_VERSION_CODE" "1.0.$GOPPO_VERSION_CODE"
 
       - name: Upload Release APK
-        if: ${{ steps.keystore.outcome == 'success' }}
+        if: ${{ steps.verify_release.outcome == 'success' }}
         uses: actions/upload-artifact@v6
         with:
           name: goppo-chat-release-apk
@@ -160,12 +244,40 @@ jobs:
         if: ${{ always() && steps.keystore.outputs.path != '' }}
         run: rm -f "${{ steps.keystore.outputs.path }}"
 
+      # ---------------------------------------------------------------- diagnostics: always, pass or fail
+      # Complete Gradle logs, JUnit XML, HTML test reports and Gradle's problem reports. No secrets are in these files
+      # (Gradle does not print the environment; google-services.json and the keystore are not collected).
+      - name: Upload diagnostics (logs and test reports)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: android-diagnostics
+          path: |
+            ci-diagnostics/
+            android-app/android/app/build/reports/tests/
+            android-app/android/app/build/test-results/
+            android-app/android/build/reports/problems/
+            android-app/node_modules/@capacitor/android/capacitor/build/reports/tests/
+            android-app/node_modules/@capacitor/android/capacitor/build/test-results/
+          if-no-files-found: warn
+          retention-days: 14
+
       - name: Summary
-        if: always()
+        if: ${{ always() }}
         run: |
           {
             echo "### Goppo Chat Android build"
-            echo "- Debug APK artifact: goppo-chat-debug-apk"
+            echo "| step | result |"
+            echo "|---|---|"
+            echo "| Kotlin unit tests | ${{ steps.unit.outcome }} |"
+            echo "| Test-result guard (no skips, all classes ran) | ${{ steps.junit.outcome }} |"
+            echo "| Debug APK build | ${{ steps.debug.outcome }} |"
+            echo "| Debug APK verification | ${{ steps.verify_debug.outcome }} |"
+            echo "| Release APK build | ${{ steps.release.outcome }} |"
+            echo "| Release APK verification | ${{ steps.verify_release.outcome }} |"
+            echo ""
+            echo "- Debug APK artifact: goppo-chat-debug-apk (only present when tests passed and the APK was verified)"
+            echo "- Logs and test reports artifact: android-diagnostics"
             if [ "$HAS_FIREBASE" = "true" ]; then echo "- Firebase: google-services.json injected (native push available)"; else echo "- Firebase: secret GOOGLE_SERVICES_JSON_BASE64 not set, so this APK has no native push"; fi
-            if [ "${{ steps.keystore.outcome }}" = "success" ]; then echo "- Release APK artifact: goppo-chat-release-apk (signed)"; else echo "- Release APK: skipped (signing secrets not set, or not requested)"; fi
+            if [ "${{ steps.verify_release.outcome }}" = "success" ]; then echo "- Release APK artifact: goppo-chat-release-apk (signed)"; else echo "- Release APK: not produced (signing secrets not set, not requested, or an earlier step failed)"; fi
           } >> "$GITHUB_STEP_SUMMARY"
