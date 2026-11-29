@@ -64,7 +64,7 @@ object ApiClient {
     private fun call(o: String, method: String, path: String, body: String?, contentType: String?, token: String?): Result {
         val conn = URL(o + path).openConnection() as HttpsURLConnection
         try {
-            conn.requestMethod = method; conn.connectTimeout = 10_000; conn.readTimeout = 25_000; conn.instanceFollowRedirects = false
+            conn.requestMethod = method; conn.connectTimeout = 6_000; conn.readTimeout = 12_000; conn.instanceFollowRedirects = false
             conn.setRequestProperty("Accept", "application/json"); conn.setRequestProperty("User-Agent", "GoppoAndroid-native")
             conn.setRequestProperty("Referer", "$o/"); conn.setRequestProperty("Origin", o)       // Flask-WTF checks the referrer on HTTPS
             CookieManager.getInstance().getCookie(o)?.let { conn.setRequestProperty("Cookie", it) }
